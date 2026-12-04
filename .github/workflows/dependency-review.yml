@@ -1,6 +1,8 @@
 name: Dependency review
 
-# The check and the shared licence allowlist live in 0xPolygon/pipelines.
+# PR gate: fails when the PR adds a dependency with a known vulnerability of
+# high severity or above, or one whose licence is outside the allowlist below.
+# Changes to this file need a code owner's review (see CODEOWNERS).
 on:
   pull_request:
 
@@ -8,24 +10,54 @@ permissions: {}
 
 jobs:
   dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write # comment-summary-in-pr
-    uses: 0xPolygon/pipelines/.github/workflows/security-dependency-review.yml@cb7db0e0135424415839eefb4a81052a84cda278 # main, 2026-11-16
-    with:
-      # Already in the lockfile under copyleft or unparsed licence data; new
-      # dependencies with those licences still fail.
-      allow-dependencies-licenses: >-
-        pkg:npm/@img/sharp-libvips-darwin-arm64,
-        pkg:npm/@img/sharp-libvips-darwin-x64,
-        pkg:npm/@img/sharp-libvips-linux-arm,
-        pkg:npm/@img/sharp-libvips-linux-arm64,
-        pkg:npm/@img/sharp-libvips-linux-ppc64,
-        pkg:npm/@img/sharp-libvips-linux-riscv64,
-        pkg:npm/@img/sharp-libvips-linux-s390x,
-        pkg:npm/@img/sharp-libvips-linux-x64,
-        pkg:npm/@img/sharp-libvips-linuxmusl-arm64,
-        pkg:npm/@img/sharp-libvips-linuxmusl-x64,
-        pkg:npm/@img/sharp-win32-arm64,
-        pkg:npm/@img/sharp-win32-ia32,
-        pkg:npm/@img/sharp-win32-x64
+    steps:
+      # Reads the PR's dependency diff through the API; no checkout needed.
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime, development, unknown
+          allow-licenses: >-
+            MIT,
+            Apache-2.0,
+            BSD-2-Clause,
+            BSD-3-Clause,
+            ISC,
+            0BSD,
+            MPL-2.0,
+            Unlicense,
+            CC0-1.0,
+            BlueOak-1.0.0,
+            BSD-2-Clause-Views,
+            CC-BY-3.0,
+            CC-BY-4.0,
+            MIT-0,
+            MITNFA,
+            PostgreSQL,
+            Python-2.0,
+            Unicode-3.0,
+            Zlib,
+            LicenseRef-scancode-google-patent-license-golang
+          # Already in the dependency tree under a licence the allowlist excludes.
+          # A new package under such a licence still fails.
+          allow-dependencies-licenses: >-
+            pkg:npm/@img/sharp-libvips-darwin-arm64,
+            pkg:npm/@img/sharp-libvips-darwin-x64,
+            pkg:npm/@img/sharp-libvips-linux-arm,
+            pkg:npm/@img/sharp-libvips-linux-arm64,
+            pkg:npm/@img/sharp-libvips-linux-ppc64,
+            pkg:npm/@img/sharp-libvips-linux-riscv64,
+            pkg:npm/@img/sharp-libvips-linux-s390x,
+            pkg:npm/@img/sharp-libvips-linux-x64,
+            pkg:npm/@img/sharp-libvips-linuxmusl-arm64,
+            pkg:npm/@img/sharp-libvips-linuxmusl-x64,
+            pkg:npm/@img/sharp-wasm32,
+            pkg:npm/@img/sharp-win32-arm64,
+            pkg:npm/@img/sharp-win32-ia32,
+            pkg:npm/@img/sharp-win32-x64
+          comment-summary-in-pr: on-failure
