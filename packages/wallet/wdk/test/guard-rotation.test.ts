@@ -190,6 +190,36 @@ describe('Guard rotation', () => {
     expect((manager as any).shared.modules.guards.getByAddress(oldGuards.wallet)).toBeUndefined()
   })
 
+  it('Should leave legacy guards in an ordinary update when migration is disabled', async () => {
+    manager = newManager({
+      guardUrl: 'https://guard.test',
+      guardAddresses: { ...oldGuards },
+      enableGuardMigration: false,
+      relayers: [testRelayer],
+    })
+    manager.registerGuardUI(vi.fn())
+    const wallet = await manager.wallets.signUp({
+      mnemonic: Mnemonic.random(Mnemonic.english),
+      kind: 'mnemonic',
+      noGuard: false,
+    })
+    expect(wallet).toBeDefined()
+    rotate(manager)
+
+    expect(await manager.wallets.migrateGuard(wallet!)).toBeUndefined()
+
+    const requestId = await manager.wallets.requestConfigurationUpdate(wallet!, {}, Actions.SessionUpdate)
+    const request = await manager.signatures.get(requestId)
+    expect(Payload.isConfigUpdate(request.envelope.payload)).toBe(true)
+    if (!Payload.isConfigUpdate(request.envelope.payload)) throw new Error('expected configuration update')
+
+    const nextConfiguration = await (manager as any).shared.sequence.stateProvider.getConfiguration(
+      request.envelope.payload.imageHash,
+    )
+    expect(nextConfiguration).toBeDefined()
+    expect(manager.wallets.referencesLegacyGuard(nextConfiguration)).toBe(true)
+  })
+
   it('Should open and sign in a second app with migration off after the first app moves the wallet', async () => {
     const mnemonic = Mnemonic.random(Mnemonic.english)
     const wallet = await signUpWithOldGuards(mnemonic)
