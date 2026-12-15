@@ -15,6 +15,8 @@ export interface Options {
   readonly arweaveUrl?: string
   readonly graphqlUrl?: string
   readonly eip5719Provider?: ethers.Provider
+  // Delay between GraphQL and ordinary archive-item retries after HTTP 429 responses.
+  // Signature candidate reads skip rate-limited records so older candidates remain available.
   readonly rateLimitRetryDelayMs?: number
   // When a signer published several signatures for the same payload (e.g. a guard wallet after a key rotation),
   // the newest one that validates is used. Signatures are checked on the chain they were made for: this returns the
@@ -567,7 +569,7 @@ export class ArweaveReader implements ConfigTracker, migrator.PresignedMigration
     subdigest: string
     signatureType: 'eip-712' | 'eth_sign' | 'erc-1271'
   }): Promise<string> {
-    let signature = await (await fetchItem(entry.id, this.options.rateLimitRetryDelayMs, this.options.arweaveUrl)).text()
+    let signature = await (await fetchItem(entry.id, this.options.rateLimitRetryDelayMs, this.options.arweaveUrl, false)).text()
     switch (entry.signatureType) {
       case 'eip-712':
         signature += '01'
@@ -665,7 +667,8 @@ export class ArweaveReader implements ConfigTracker, migrator.PresignedMigration
     }
     const picked = await pickSignature(
       items,
-      item => fetchItem(item.id, this.options.rateLimitRetryDelayMs, this.options.arweaveUrl).then(response => response.text()),
+      item =>
+        fetchItem(item.id, this.options.rateLimitRetryDelayMs, this.options.arweaveUrl, false).then(response => response.text()),
       this.options.validationProviders
         ? async (_item, data) => {
             const { transactions, nonce, signature } = decode(data)
@@ -788,17 +791,21 @@ async function findItems(
 async function fetchItem(
   id: string,
   rateLimitRetryDelayMs = defaults.rateLimitRetryDelayMs,
-  arweaveUrl = defaults.arweaveUrl
+  arweaveUrl = defaults.arweaveUrl,
+  retryOnRateLimit = true
 ): Promise<Response> {
   while (true) {
     const response = await fetch(`${arweaveUrl}/${id}`, { redirect: 'follow' })
-    if (response.status !== 429) {
-      return response
+    if (response.status === 429 && retryOnRateLimit) {
+      console.warn(`archive item request was rate limited; retrying in ${rateLimitRetryDelayMs / 1000} seconds`)
+      await new Promise(resolve => setTimeout(resolve, rateLimitRetryDelayMs))
+      continue
     }
-    console.warn(
-      `rate limited by ${arweaveUrl}, trying again in ${rateLimitRetryDelayMs / 1000} seconds at ${new Date(Date.now() + rateLimitRetryDelayMs).toLocaleTimeString()}`
-    )
-    await new Promise(resolve => setTimeout(resolve, rateLimitRetryDelayMs))
+    if (!response.ok) {
+      // Candidate selection must be able to skip an unavailable record and try older ones.
+      throw new Error(`archive item request failed with HTTP ${response.status}`)
+    }
+    return response
   }
 }
 
