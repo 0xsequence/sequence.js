@@ -1461,43 +1461,61 @@ export class Wallets implements WalletsInterface {
       throw new Error('invalid-request-payload')
     }
 
+    let wallet: CoreWallet | undefined
+    let alreadyApplied = false
     if (request.action === Actions.MigrateGuard) {
       if (!this.shared.sequence.enableGuardMigration) {
         throw new Error('guard-migration-disabled')
       }
       if (request.status !== 'pending') {
-        throw new Error('signature-request-not-pending')
+        if (request.status === 'cancelled') {
+          wallet = new CoreWallet(request.wallet, {
+            stateProvider: this.shared.sequence.stateProvider,
+            guest: this.shared.sequence.guest,
+          })
+          const currentStatus = await wallet.getStatus()
+          alreadyApplied = Hex.from(currentStatus.imageHash) === Hex.from(request.envelope.payload.imageHash)
+        }
+        if (!alreadyApplied) {
+          throw new Error('signature-request-not-pending')
+        }
       }
-      const walletKey = request.wallet.toLowerCase()
-      if ((this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
-        throw new Error('guard-migration-deferred')
-      }
-      const competingUpdates = (await this.shared.modules.signatures.list()).some(
-        (pending) =>
-          pending.id !== requestId &&
-          pending.status === 'pending' &&
-          pending.wallet.toLowerCase() === walletKey &&
-          Payload.isConfigUpdate(pending.envelope.payload) &&
-          pending.action !== Actions.MigrateGuard,
-      )
-      if (competingUpdates) {
-        throw new Error('guard-migration-deferred')
+      if (!alreadyApplied) {
+        const walletKey = request.wallet.toLowerCase()
+        if ((this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
+          throw new Error('guard-migration-deferred')
+        }
+        const competingUpdates = (await this.shared.modules.signatures.list()).some(
+          (pending) =>
+            pending.id !== requestId &&
+            pending.status === 'pending' &&
+            pending.wallet.toLowerCase() === walletKey &&
+            Payload.isConfigUpdate(pending.envelope.payload) &&
+            pending.action !== Actions.MigrateGuard,
+        )
+        if (competingUpdates) {
+          throw new Error('guard-migration-deferred')
+        }
       }
     }
 
-    if (!Envelope.reachedThreshold(request.envelope)) {
+    if (!alreadyApplied && !Envelope.reachedThreshold(request.envelope)) {
       throw new Error('insufficient-weight')
     }
 
-    const wallet = new CoreWallet(request.wallet, {
+    wallet ??= new CoreWallet(request.wallet, {
       stateProvider: this.shared.sequence.stateProvider,
       guest: this.shared.sequence.guest,
     })
 
-    await wallet.submitUpdate(request.envelope as Envelope.Signed<Payload.ConfigUpdate>)
+    if (!alreadyApplied) {
+      await wallet.submitUpdate(request.envelope as Envelope.Signed<Payload.ConfigUpdate>, {
+        expectedConfigurationHash: Hex.from(Config.hashConfiguration(request.envelope.configuration)),
+      })
+    }
     await this.shared.modules.signatures.complete(requestId)
 
-    if (request.action !== Actions.MigrateGuard) {
+    if (alreadyApplied || request.action !== Actions.MigrateGuard) {
       return
     }
 

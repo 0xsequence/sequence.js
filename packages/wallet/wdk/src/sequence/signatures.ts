@@ -364,12 +364,15 @@ export class Signatures implements SignaturesInterface {
 
     if (request?.envelope.payload.type === 'config-update') {
       // Clear pending config updates for the same wallet with a checkpoint equal or lower than the completed update
+      // An ordinary update can arrive while a Guard migration is being submitted by another manager. Keep that
+      // request pending; Wallets rejects its stale base so the caller can refresh and request signatures again.
       const pendingRequests = await this.shared.databases.signatures.list()
       const pendingConfigUpdatesToClear = pendingRequests.filter(
         (sig) =>
           Address.isEqual(sig.wallet, request.wallet) &&
           sig.envelope.payload.type === 'config-update' &&
           sig.status === 'pending' &&
+          (request.action !== Actions.MigrateGuard || sig.action === Actions.MigrateGuard) &&
           sig.envelope.configuration.checkpoint <= request.envelope.configuration.checkpoint &&
           sig.id !== requestId,
       )

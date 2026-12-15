@@ -217,12 +217,22 @@ export class Wallet {
 
   async submitUpdate(
     envelope: Envelope.Signed<Payload.ConfigUpdate>,
-    options?: { noValidateSave?: boolean },
+    options?: { noValidateSave?: boolean; expectedConfigurationHash?: Hex.Hex },
   ): Promise<void> {
     const [status, newConfig] = await Promise.all([
       this.getStatus(),
       this.stateProvider.getConfiguration(envelope.payload.imageHash),
     ])
+
+    if (options?.expectedConfigurationHash) {
+      const currentConfigurationHash = Hex.from(Config.hashConfiguration(status.configuration))
+      if (currentConfigurationHash !== options.expectedConfigurationHash) {
+        if (Hex.from(status.imageHash) === Hex.from(envelope.payload.imageHash)) {
+          return
+        }
+        throw new Error('configuration-update-stale')
+      }
+    }
 
     if (!newConfig) {
       throw new Error(`cannot find configuration details for ${envelope.payload.imageHash}`)
