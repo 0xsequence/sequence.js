@@ -131,6 +131,7 @@ describe('Guard rotation', () => {
   afterEach(async () => {
     await manager?.stop()
     vi.unstubAllGlobals()
+    vi.restoreAllMocks()
     guardRequests.length = 0
     relayed.length = 0
     failNextRelay = false
@@ -301,6 +302,9 @@ describe('Guard rotation', () => {
     expect(guardRequests).toEqual([oldGuards.wallet])
 
     await manager!.wallets.completeConfigurationUpdate(requestId!)
+    await expect(manager!.wallets.completeConfigurationUpdate(requestId!)).rejects.toThrow(
+      'signature-request-not-pending',
+    )
 
     const after = await manager!.wallets.getConfiguration(wallet)
     expect(after.walletGuard?.address).toBe(newGuards.wallet)
@@ -316,17 +320,97 @@ describe('Guard rotation', () => {
     expect(await manager!.wallets.needsGuardMigration(wallet)).toBe(false)
   })
 
-  it('Should migrate the guards as part of any other configuration update', async () => {
+  it('Should keep an ordinary configuration update independent from Guard migration', async () => {
     const wallet = await signUpWithOldGuards()
+    ;((manager as any).shared.sequence.networks as unknown[]).length = 0
     rotate(manager!)
 
     const requestId = await manager!.wallets.requestConfigurationUpdate(wallet, {}, Actions.SessionUpdate)
     await signAll(manager!, requestId)
-    expect(guardRequests).toEqual([oldGuards.wallet])
     await manager!.wallets.completeConfigurationUpdate(requestId)
 
-    const after = await manager!.wallets.getConfiguration(wallet)
-    expect(after.walletGuard?.address).toBe(newGuards.wallet)
+    expect(guardRequests).toEqual([oldGuards.wallet])
+    expect((await manager!.wallets.getConfiguration(wallet)).walletGuard?.address).toBe(oldGuards.wallet)
+
+    const migrationId = await manager!.wallets.migrateGuard(wallet)
+    expect(migrationId).toBeDefined()
+    await signAll(manager!, migrationId!)
+    await manager!.wallets.completeConfigurationUpdate(migrationId!)
+    expect((await manager!.wallets.getConfiguration(wallet)).walletGuard?.address).toBe(newGuards.wallet)
+  })
+
+  it('Should leave a signed migration pending while disabled and reject a cancelled migration', async () => {
+    const wallet = await signUpWithOldGuards()
+    ;((manager as any).shared.sequence.networks as unknown[]).length = 0
+    rotate(manager!)
+
+    const firstMigration = await manager!.wallets.migrateGuard(wallet)
+    expect(firstMigration).toBeDefined()
+    await signAll(manager!, firstMigration!)
+
+    const sequence = (manager as any).shared.sequence
+    sequence.enableGuardMigration = false
+    await expect(manager!.wallets.completeConfigurationUpdate(firstMigration!)).rejects.toThrow(
+      'guard-migration-disabled',
+    )
+    expect((await manager!.signatures.get(firstMigration!)).status).toBe('pending')
+    expect((await manager!.wallets.getConfiguration(wallet)).walletGuard?.address).toBe(oldGuards.wallet)
+
+    sequence.enableGuardMigration = true
+    await manager!.signatures.cancel(firstMigration!)
+    await expect(manager!.wallets.completeConfigurationUpdate(firstMigration!)).rejects.toThrow(
+      'signature-request-not-pending',
+    )
+    expect((await manager!.wallets.getConfiguration(wallet)).walletGuard?.address).toBe(oldGuards.wallet)
+
+    const replacementMigration = await manager!.wallets.migrateGuard(wallet)
+    expect(replacementMigration).toBeDefined()
+    await signAll(manager!, replacementMigration!)
+    await manager!.wallets.completeConfigurationUpdate(replacementMigration!)
+    expect((await manager!.wallets.getConfiguration(wallet)).walletGuard?.address).toBe(newGuards.wallet)
+  })
+
+  it('Should defer migration when an ordinary update is preparing or pending', async () => {
+    const wallet = await signUpWithOldGuards()
+    ;((manager as any).shared.sequence.networks as unknown[]).length = 0
+    rotate(manager!)
+
+    let signalEntered!: () => void
+    const entered = new Promise<void>((resolve) => {
+      signalEntered = resolve
+    })
+    let releasePreparation!: () => void
+    const preparationGate = new Promise<void>((resolve) => {
+      releasePreparation = resolve
+    })
+    const recovery = (manager as any).shared.modules.recovery
+    const assertConfiguration = recovery.assertConfiguration.bind(recovery)
+    let holdFirstPreparation = true
+    vi.spyOn(recovery, 'assertConfiguration').mockImplementation(async (configuration: unknown) => {
+      if (holdFirstPreparation) {
+        holdFirstPreparation = false
+        signalEntered()
+        await preparationGate
+      }
+      return assertConfiguration(configuration)
+    })
+
+    const migration = manager!.wallets.migrateGuard(wallet)
+    await entered
+    const ordinary = manager!.wallets.requestConfigurationUpdate(wallet, {}, Actions.SessionUpdate)
+    releasePreparation()
+
+    await expect(migration).rejects.toThrow('guard-migration-deferred')
+    const ordinaryId = await ordinary
+    expect((await manager!.signatures.get(ordinaryId)).action).toBe(Actions.SessionUpdate)
+    await signAll(manager!, ordinaryId)
+    await manager!.wallets.completeConfigurationUpdate(ordinaryId)
+
+    const nextMigrationId = await manager!.wallets.migrateGuard(wallet)
+    expect(nextMigrationId).toBeDefined()
+    await signAll(manager!, nextMigrationId!)
+    await manager!.wallets.completeConfigurationUpdate(nextMigrationId!)
+    expect((await manager!.wallets.getConfiguration(wallet)).walletGuard?.address).toBe(newGuards.wallet)
   })
 
   it('Should not move the guards when logging out', async () => {
@@ -394,12 +478,39 @@ describe('Guard rotation', () => {
     expect(guardRequests).toEqual([newGuards.wallet])
     const results = await manager!.wallets.completeGuardSettlement(settlementId!)
     expect(results).toEqual([{ chainId: 42161, opHash: expect.any(String) }])
+    await expect(manager!.wallets.completeGuardSettlement(settlementId!)).rejects.toThrow(
+      'signature-request-not-pending',
+    )
 
     // The wallet is deployed with the new configuration on-chain, nothing is left to settle
     const after = await onChainImageHash(manager!, wallet)
     expect(after.deployed).toBe(true)
     expect(after.onChain).toBe(after.latest)
     expect(await manager!.wallets.prepareGuardSettlement(wallet)).toBeUndefined()
+  }, 30_000)
+
+  it('Should keep a signed settlement pending while disabled and reject a cancelled settlement', async () => {
+    const wallet = await signUpWithOldGuards()
+    await fund(wallet)
+    rotate(manager!)
+    await migrateAndSign(wallet)
+
+    const [settlementId] = await pendingSettlement()
+    expect(settlementId).toBeDefined()
+    await signAll(manager!, settlementId!)
+
+    const sequence = (manager as any).shared.sequence
+    sequence.enableGuardMigration = false
+    await expect(manager!.wallets.completeGuardSettlement(settlementId!)).rejects.toThrow('guard-migration-disabled')
+    expect((await manager!.signatures.get(settlementId!)).status).toBe('pending')
+    expect(relayed).toEqual([])
+
+    sequence.enableGuardMigration = true
+    await manager!.signatures.cancel(settlementId!)
+    await expect(manager!.wallets.completeGuardSettlement(settlementId!)).rejects.toThrow(
+      'signature-request-not-pending',
+    )
+    expect(relayed).toEqual([])
   }, 30_000)
 
   it('Should not settle where the wallet is neither deployed nor funded', async () => {

@@ -163,6 +163,9 @@ export class GuardSettlements {
     if (request.action !== Actions.GuardSettlement || !Payload.isCalls(request.envelope.payload)) {
       throw new Error('invalid-request-action')
     }
+    if (request.status !== 'pending') {
+      throw new Error('signature-request-not-pending')
+    }
 
     const envelope = request.envelope as Envelope.Signed<Payload.Calls>
     if (!Envelope.reachedThreshold(envelope)) {

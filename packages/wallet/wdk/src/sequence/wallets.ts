@@ -465,10 +465,8 @@ export interface WalletsInterface {
   /**
    * Initiates a configuration update that replaces rotated-out guards with the current guards.
    *
-   * Any other configuration update (login, logout, session changes, etc.) performs the same
-   * replacement, this method lets a logged-in device migrate without waiting for one.
-   * The update is signed by a device and by the guard currently in the configuration,
-   * finish it with `completeConfigurationUpdate`.
+   * This explicit update is signed by a device and by the guard currently in the configuration.
+   * Ordinary updates do not rotate guards. Finish it with `completeConfigurationUpdate`.
    *
    * @param wallet The wallet address to migrate.
    * @returns A promise that resolves to the signature request id, or undefined if there is nothing to migrate.
@@ -764,6 +762,8 @@ export class Wallets implements WalletsInterface {
   private walletSelectionUiHandler: WalletSelectionUiHandler | null = null
 
   private pendingMnemonicOrPasskeyLogin?: typeof Kinds.LoginMnemonic | typeof Kinds.LoginPasskey
+
+  private readonly ordinaryConfigUpdatesInFlight = new Map<string, number>()
 
   constructor(private readonly shared: Shared) {}
 
@@ -1312,47 +1312,74 @@ export class Wallets implements WalletsInterface {
     action: Action,
     origin?: string,
   ) {
-    const wallet = new CoreWallet(address, {
-      stateProvider: this.shared.sequence.stateProvider,
-      guest: this.shared.sequence.guest,
-    })
+    const isGuardMigration = action === Actions.MigrateGuard
+    const walletKey = address.toLowerCase()
+    if (!isGuardMigration) {
+      this.ordinaryConfigUpdatesInFlight.set(walletKey, (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) + 1)
+    }
 
-    const status = await wallet.getStatus()
-    const { loginTopology, devicesTopology, modules, guardTopology } = fromConfig(status.configuration)
+    try {
+      if (isGuardMigration && !this.shared.sequence.enableGuardMigration) {
+        throw new Error('guard-migration-disabled')
+      }
 
-    const nextLoginTopology = changes.loginTopology ?? loginTopology
-    const nextDevicesTopology = changes.devicesTopology ?? devicesTopology
+      const wallet = new CoreWallet(address, {
+        stateProvider: this.shared.sequence.stateProvider,
+        guest: this.shared.sequence.guest,
+      })
 
-    // Every configuration update also moves the wallet off rotated-out guards, except logouts: the device that
-    // signs a logout is leaving, the next update by a remaining device moves the wallet
-    const skipGuardMigration =
-      !this.shared.sequence.enableGuardMigration || action === Actions.Logout || action === Actions.RemoteLogout
-    const migrated = skipGuardMigration
-      ? { modules: changes.modules ?? modules, guardTopology: changes.guardTopology ?? guardTopology }
-      : this.migrateGuardParts(changes.modules ?? modules, changes.guardTopology ?? guardTopology)
-    const nextModules = migrated.modules
-    const nextGuardTopology = migrated.guardTopology
+      const status = await wallet.getStatus()
+      const { loginTopology, devicesTopology, modules, guardTopology } = fromConfig(status.configuration)
 
-    // Every configuration update goes through here, so this also cleans up
-    // recovery modules of older configurations
-    await this.shared.modules.recovery.cleanModules(nextModules)
+      const nextLoginTopology = changes.loginTopology ?? loginTopology
+      const nextDevicesTopology = changes.devicesTopology ?? devicesTopology
 
-    const nextConfiguration = toConfig(
-      status.configuration.checkpoint + 1n,
-      nextLoginTopology,
-      nextDevicesTopology,
-      nextModules,
-      nextGuardTopology,
-    )
-    await this.shared.modules.recovery.assertConfiguration(nextConfiguration)
+      // Guard rotation is an explicit operation. Piggybacking it on an ordinary update can make
+      // a persisted session revocation or logout carry a migration that is later resumed unexpectedly.
+      const migrated = isGuardMigration
+        ? this.migrateGuardParts(changes.modules ?? modules, changes.guardTopology ?? guardTopology)
+        : { modules: changes.modules ?? modules, guardTopology: changes.guardTopology ?? guardTopology, changed: false }
+      if (isGuardMigration && !migrated.changed) {
+        throw new Error('guard-migration-not-needed')
+      }
+      if (isGuardMigration && (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
+        throw new Error('guard-migration-deferred')
+      }
+      const nextModules = migrated.modules
+      const nextGuardTopology = migrated.guardTopology
 
-    const envelope = await wallet.prepareUpdate(nextConfiguration)
+      // Every configuration update goes through here, so this also cleans up
+      // recovery modules of older configurations
+      await this.shared.modules.recovery.cleanModules(nextModules)
 
-    const requestId = await this.shared.modules.signatures.request(envelope, action, {
-      origin,
-    })
+      const nextConfiguration = toConfig(
+        status.configuration.checkpoint + 1n,
+        nextLoginTopology,
+        nextDevicesTopology,
+        nextModules,
+        nextGuardTopology,
+      )
+      await this.shared.modules.recovery.assertConfiguration(nextConfiguration)
 
-    return requestId
+      const envelope = await wallet.prepareUpdate(nextConfiguration)
+
+      // Recheck after asynchronous preparation so a normal update that started in the meantime wins.
+      if (isGuardMigration && (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
+        throw new Error('guard-migration-deferred')
+      }
+
+      const requestId = await this.shared.modules.signatures.request(envelope, action, {
+        origin,
+      })
+
+      return requestId
+    } finally {
+      if (!isGuardMigration) {
+        const remaining = (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 1) - 1
+        if (remaining === 0) this.ordinaryConfigUpdatesInFlight.delete(walletKey)
+        else this.ordinaryConfigUpdatesInFlight.set(walletKey, remaining)
+      }
+    }
   }
 
   private migrateGuardParts(
@@ -1423,7 +1450,7 @@ export class Wallets implements WalletsInterface {
 
   public async completeGuardSettlement(requestId: string): Promise<GuardSettlementResult[]> {
     if (!this.shared.sequence.enableGuardMigration) {
-      return []
+      throw new Error('guard-migration-disabled')
     }
     return this.shared.modules.guardSettlements.complete(requestId)
   }
@@ -1432,6 +1459,30 @@ export class Wallets implements WalletsInterface {
     const request = await this.shared.modules.signatures.get(requestId)
     if (!Payload.isConfigUpdate(request.envelope.payload)) {
       throw new Error('invalid-request-payload')
+    }
+
+    if (request.action === Actions.MigrateGuard) {
+      if (!this.shared.sequence.enableGuardMigration) {
+        throw new Error('guard-migration-disabled')
+      }
+      if (request.status !== 'pending') {
+        throw new Error('signature-request-not-pending')
+      }
+      const walletKey = request.wallet.toLowerCase()
+      if ((this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
+        throw new Error('guard-migration-deferred')
+      }
+      const competingUpdates = (await this.shared.modules.signatures.list()).some(
+        (pending) =>
+          pending.id !== requestId &&
+          pending.status === 'pending' &&
+          pending.wallet.toLowerCase() === walletKey &&
+          Payload.isConfigUpdate(pending.envelope.payload) &&
+          pending.action !== Actions.MigrateGuard,
+      )
+      if (competingUpdates) {
+        throw new Error('guard-migration-deferred')
+      }
     }
 
     if (!Envelope.reachedThreshold(request.envelope)) {
@@ -1446,7 +1497,7 @@ export class Wallets implements WalletsInterface {
     await wallet.submitUpdate(request.envelope as Envelope.Signed<Payload.ConfigUpdate>)
     await this.shared.modules.signatures.complete(requestId)
 
-    if (!this.shared.sequence.enableGuardMigration) {
+    if (request.action !== Actions.MigrateGuard) {
       return
     }
 
