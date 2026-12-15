@@ -53,19 +53,24 @@ describe('Arweave signature selection', () => {
     expect(picked).to.deep.equal({ entry: 'old', signature: 'sig-old' })
   })
 
-  it('Should prefer a signature that could not be checked over one that is invalid', async () => {
+  it('Should return an unchecked candidate rather than a candidate proven invalid', async () => {
     const picked = await trackers.arweave.pickSignature(['new', 'old'], load, validity({ new: false, old: undefined }))
     expect(picked).to.deep.equal({ entry: 'old', signature: 'sig-old' })
   })
 
-  it('Should treat a failed check as unknown, not invalid', async () => {
+  it('Should preserve the newest candidate when provider validation fails', async () => {
     const picked = await trackers.arweave.pickSignature(['new', 'old'], load, validity({ new: 'throw', old: false }))
     expect(picked).to.deep.equal({ entry: 'new', signature: 'sig-new' })
   })
 
-  it('Should use the newest signature when every signature is invalid', async () => {
+  it('Should preserve the newest candidate when every candidate is proven invalid', async () => {
     const picked = await trackers.arweave.pickSignature(['new', 'old'], load, validity({ new: false, old: false }))
     expect(picked).to.deep.equal({ entry: 'new', signature: 'sig-new' })
+  })
+
+  it('Should skip a failed read and select an older candidate only when it validates', async () => {
+    const picked = await trackers.arweave.pickSignature(['missing', 'old'], load, validity({ old: true }))
+    expect(picked).to.deep.equal({ entry: 'old', signature: 'sig-old' })
   })
 
   it('Should skip signatures that cannot be loaded', async () => {
@@ -118,5 +123,31 @@ describe('Arweave signature check', () => {
       }
     } as unknown as ethers.Provider
     expect(await trackers.arweave.checkSignature(reverting, signer.address, digest, '0x1234', true)).to.equal(false)
+  })
+
+  it('Should treat failed code reads and malformed contract responses as unknown', async () => {
+    const failingCode = {
+      getCode: async () => {
+        throw ethers.makeError('provider unavailable', 'CALL_EXCEPTION', {
+          action: 'call',
+          data: '0x',
+          reason: null,
+          transaction: { to: null, data: '0x' },
+          invocation: null,
+          revert: null
+        })
+      }
+    } as unknown as ethers.Provider
+    expect(await trackers.arweave.checkSignature(failingCode, signer.address, digest, '0x1234', true)).to.equal(undefined)
+
+    const malformedResponse = {
+      getCode: async () => '0x6000',
+      call: async () => {
+        throw ethers.makeError('malformed provider response', 'BAD_DATA', { value: '0x' })
+      }
+    } as unknown as ethers.Provider
+    expect(await trackers.arweave.checkSignature(malformedResponse, signer.address, digest, '0x1234', true)).to.equal(
+      undefined
+    )
   })
 })

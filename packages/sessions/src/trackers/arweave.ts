@@ -70,8 +70,10 @@ export type Validity = boolean | undefined
 /**
  * Picks a signature among entries ordered newest first:
  * - the newest entry that validates;
- * - otherwise the newest entry that could not be checked (it may be valid, the ones checked are not);
- * - otherwise (every entry checked and invalid, or no validator) the newest entry.
+ * - otherwise the newest entry that could not be checked (it remains a candidate for later on-chain validation);
+ * - otherwise the newest entry if every candidate was checked and invalid.
+ * Without a validator, the newest loadable entry is returned for backwards compatibility. Returning a candidate does
+ * not assert that it is valid; the wallet contract remains the authority when the signature is used.
  * Entries whose signature can't be loaded are skipped.
  */
 export async function pickSignature<E>(
@@ -117,7 +119,7 @@ export async function pickSignature<E>(
     return newestUnchecked
   }
   if (newest && check) {
-    console.warn('no signature validates, using the newest one')
+    console.warn('no signature validates, using the newest candidate for later on-chain validation')
   }
   return newest
 }
@@ -145,14 +147,22 @@ export async function checkSignature(
   if (!provider) {
     return undefined
   }
+  let code: string
   try {
-    if ((await provider.getCode(signer)) === '0x') {
-      return undefined
-    }
+    code = await provider.getCode(signer)
+  } catch {
+    // A code lookup failure says nothing about the signature, even if a provider reports it as a call exception.
+    return undefined
+  }
+  if (code === '0x') {
+    return undefined
+  }
+
+  try {
     return await commons.EIP1271.isValidEIP1271Signature(signer, ethers.hexlify(digest), signature, provider)
   } catch (error) {
-    // The signer's code rejected it (wallets revert on invalid signatures), anything else is a failed check
-    if (ethers.isError(error, 'CALL_EXCEPTION') || ethers.isError(error, 'BAD_DATA')) {
+    // A signer contract revert rejects this signature. Malformed or unavailable RPC data is unknown.
+    if (ethers.isError(error, 'CALL_EXCEPTION')) {
       return false
     }
     return undefined
@@ -645,9 +655,14 @@ export class ArweaveReader implements ConfigTracker, migrator.PresignedMigration
       return { transactions, nonce, signature: signature as string, subdigest }
     }
 
-    // Newest first: use the newest migration whose signature validates on its chain. The wallet's ERC-1271 check
-    // takes the transactions digest and applies its own domain (chain id, wallet address).
-    const validationProvider = this.options.validationProviders?.(BigInt(chainId))
+    // Newest first: prefer a migration whose signature validates on its chain. Unchecked signatures remain candidates
+    // for the wallet's on-chain validation (the ERC-1271 check applies its own domain using chain id and wallet).
+    let validationProvider: ethers.Provider | undefined
+    try {
+      validationProvider = this.options.validationProviders?.(BigInt(chainId))
+    } catch {
+      console.warn(`unable to resolve validation provider for chain ${chainId} migration signature`)
+    }
     const picked = await pickSignature(
       items,
       item => fetchItem(item.id, this.options.rateLimitRetryDelayMs, this.options.arweaveUrl).then(response => response.text()),
