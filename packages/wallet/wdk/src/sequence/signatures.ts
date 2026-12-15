@@ -3,6 +3,7 @@ import { Config, Payload } from '@0xsequence/wallet-primitives'
 import { Address, Hex } from 'ox'
 import { v7 as uuidv7 } from 'uuid'
 import { Shared } from './manager.js'
+import { Actions } from './types/signature-request.js'
 import {
   Action,
   ActionToPayload,
@@ -136,7 +137,28 @@ export interface SignaturesInterface {
 }
 
 export class Signatures implements SignaturesInterface {
+  private readonly configUpdateLocks = new Map<string, Promise<void>>()
+
   constructor(private readonly shared: Shared) {}
+
+  private async withConfigUpdateLock<T>(wallet: Address.Address, operation: () => Promise<T>): Promise<T> {
+    const key = wallet.toLowerCase()
+    const previous = this.configUpdateLocks.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.configUpdateLocks.set(key, current)
+    await previous
+    try {
+      return await operation()
+    } finally {
+      release()
+      if (this.configUpdateLocks.get(key) === current) {
+        this.configUpdateLocks.delete(key)
+      }
+    }
+  }
 
   initialize() {
     this.shared.modules.cron.registerJob('prune-signatures', 10 * 60 * 1000, async () => {
@@ -342,12 +364,15 @@ export class Signatures implements SignaturesInterface {
 
     if (request?.envelope.payload.type === 'config-update') {
       // Clear pending config updates for the same wallet with a checkpoint equal or lower than the completed update
+      // An ordinary update can arrive while a Guard migration is being submitted by another manager. Keep that
+      // request pending; Wallets rejects its stale base so the caller can refresh and request signatures again.
       const pendingRequests = await this.shared.databases.signatures.list()
       const pendingConfigUpdatesToClear = pendingRequests.filter(
         (sig) =>
           Address.isEqual(sig.wallet, request.wallet) &&
           sig.envelope.payload.type === 'config-update' &&
           sig.status === 'pending' &&
+          (request.action !== Actions.MigrateGuard || sig.action === Actions.MigrateGuard) &&
           sig.envelope.configuration.checkpoint <= request.envelope.configuration.checkpoint &&
           sig.id !== requestId,
       )
@@ -368,48 +393,74 @@ export class Signatures implements SignaturesInterface {
       origin?: string
     } = {},
   ): Promise<string> {
-    // If the action is a config update, we need to remove all signature requests
-    // for the same wallet that also involve configuration updates
-    // as it may cause race conditions
-    // TODO: Eventually we should define a "delta configuration" signature request
-    if (Payload.isConfigUpdate(envelope.payload)) {
-      const pendingRequests = await this.shared.databases.signatures.list()
-      const pendingConfigUpdatesToClear = pendingRequests.filter(
-        (sig) => Address.isEqual(sig.wallet, envelope.wallet) && Payload.isConfigUpdate(sig.envelope.payload),
-      )
+    const createRequest = async () => {
+      // If the action is a config update, we need to remove all signature requests
+      // for the same wallet that also involve configuration updates
+      // as it may cause race conditions
+      // TODO: Eventually we should define a "delta configuration" signature request
+      if (Payload.isConfigUpdate(envelope.payload)) {
+        const pendingRequests = await this.shared.databases.signatures.list()
+        const pendingConfigUpdatesToClear = pendingRequests.filter(
+          (sig) =>
+            sig.status === 'pending' &&
+            Address.isEqual(sig.wallet, envelope.wallet) &&
+            Payload.isConfigUpdate(sig.envelope.payload),
+        )
 
-      console.warn(
-        'Deleting conflicting configuration updates for wallet',
-        envelope.wallet,
-        pendingConfigUpdatesToClear.map((pc) => pc.id),
-      )
-      const cancellationResults = await Promise.allSettled(
-        pendingConfigUpdatesToClear.map((sig) => this.shared.modules.signatures.cancel(sig.id)),
-      )
-      cancellationResults.forEach((result, index) => {
-        if (result.status === 'rejected') {
-          const failedSigId = pendingConfigUpdatesToClear[index]?.id
-          console.error(
-            `Failed to cancel conflicting signature request ${failedSigId || 'unknown ID'} during logout preparation:`,
-            result.reason,
+        if (action === Actions.MigrateGuard) {
+          if (pendingConfigUpdatesToClear.some((sig) => sig.action !== Actions.MigrateGuard)) {
+            throw new Error('guard-migration-deferred')
+          }
+
+          const existingMigration = pendingConfigUpdatesToClear.find(
+            (sig) =>
+              sig.action === Actions.MigrateGuard &&
+              Payload.isConfigUpdate(sig.envelope.payload) &&
+              Payload.isConfigUpdate(envelope.payload) &&
+              sig.envelope.payload.imageHash === envelope.payload.imageHash,
           )
+          if (existingMigration) {
+            return existingMigration.id
+          }
         }
+
+        const conflictingRequests =
+          action === Actions.MigrateGuard
+            ? pendingConfigUpdatesToClear.filter((sig) => sig.action === Actions.MigrateGuard)
+            : pendingConfigUpdatesToClear
+        const cancellationResults = await Promise.allSettled(
+          conflictingRequests.map((sig) => this.shared.modules.signatures.cancel(sig.id)),
+        )
+        cancellationResults.forEach((result, index) => {
+          if (result.status === 'rejected') {
+            const failedSigId = conflictingRequests[index]?.id
+            console.error(
+              `Failed to cancel conflicting signature request ${failedSigId || 'unknown ID'} during logout preparation:`,
+              result.reason,
+            )
+          }
+        })
+      }
+
+      const id = uuidv7()
+
+      await this.shared.databases.signatures.set({
+        id,
+        wallet: envelope.wallet,
+        envelope: Envelope.toSigned(envelope),
+        origin: options.origin ?? 'unknown',
+        action,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
       })
+
+      return id
     }
 
-    const id = uuidv7()
-
-    await this.shared.databases.signatures.set({
-      id,
-      wallet: envelope.wallet,
-      envelope: Envelope.toSigned(envelope),
-      origin: options.origin ?? 'unknown',
-      action,
-      createdAt: new Date().toISOString(),
-      status: 'pending',
-    })
-
-    return id
+    if (Payload.isConfigUpdate(envelope.payload)) {
+      return this.withConfigUpdateLock(envelope.wallet, createRequest)
+    }
+    return createRequest()
   }
 
   async addSignature(requestId: string, signature: Envelope.SapientSignature | Envelope.Signature) {

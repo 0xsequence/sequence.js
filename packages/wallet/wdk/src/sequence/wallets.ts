@@ -7,6 +7,7 @@ import { IdTokenHandler } from './handlers/idtoken.js'
 import { MnemonicHandler } from './handlers/mnemonic.js'
 import { OtpHandler } from './handlers/otp.js'
 import { Shared } from './manager.js'
+import type { GuardSettlementResult } from './guard-settlement.js'
 import { Device } from './types/device.js'
 import { Action, Actions, Module } from './types/index.js'
 import { Kinds, SignerWithKind, WitnessExtraSignerKind } from './types/signer.js'
@@ -453,6 +454,49 @@ export interface WalletsInterface {
   completeConfigurationUpdate(requestId: string): Promise<void>
 
   /**
+   * Checks whether the wallet's latest configuration still references a rotated-out guard
+   * (one of `ManagerOptions.legacyGuardAddresses`).
+   *
+   * @param wallet The wallet address to check.
+   * @returns A promise that resolves to true if the wallet should call `migrateGuard`.
+   */
+  needsGuardMigration(wallet: Address.Address): Promise<boolean>
+
+  /**
+   * Initiates a configuration update that replaces rotated-out guards with the current guards.
+   *
+   * This explicit update is signed by a device and by the guard currently in the configuration.
+   * Ordinary updates do not rotate guards. Finish it with `completeConfigurationUpdate`.
+   *
+   * @param wallet The wallet address to migrate.
+   * @returns A promise that resolves to the signature request id, or undefined if there is nothing to migrate.
+   */
+  migrateGuard(wallet: Address.Address): Promise<string | undefined>
+
+  /**
+   * Requests the signatures for the settlement of the wallet's latest configuration.
+   *
+   * Until the latest configuration is written on a chain, an older one (with a rotated-out guard) stays valid there.
+   * Call it after a guard migration and whenever the wallet opens: it checks the chains where the wallet is deployed or
+   * holds native funds and returns undefined if none of them still has a configuration with a rotated-out guard.
+   * Signed by a device and the current guard. Finish it with `completeGuardSettlement`.
+   *
+   * @param wallet The wallet address.
+   * @returns A promise that resolves to the signature request id, or undefined if no chain needs a settlement.
+   * @throws If the wallet still references a rotated-out guard (call `migrateGuard` first).
+   */
+  prepareGuardSettlement(wallet: Address.Address): Promise<string | undefined>
+
+  /**
+   * Sends a signed settlement through the relayer to every chain that still needs it.
+   * A chain that fails is reported in the result and retried the next time `prepareGuardSettlement` runs.
+   *
+   * @param requestId The ID of the signed settlement request.
+   * @returns One result per chain, with the relayer operation hash or the error.
+   */
+  completeGuardSettlement(requestId: string): Promise<GuardSettlementResult[]>
+
+  /**
    * Retrieves the full, resolved configuration of a wallet.
    *
    * This method provides a detailed view of the wallet's structure, including lists of login signers,
@@ -718,6 +762,8 @@ export class Wallets implements WalletsInterface {
   private walletSelectionUiHandler: WalletSelectionUiHandler | null = null
 
   private pendingMnemonicOrPasskeyLogin?: typeof Kinds.LoginMnemonic | typeof Kinds.LoginPasskey
+
+  private readonly ordinaryConfigUpdatesInFlight = new Map<string, number>()
 
   constructor(private readonly shared: Shared) {}
 
@@ -1266,39 +1312,147 @@ export class Wallets implements WalletsInterface {
     action: Action,
     origin?: string,
   ) {
-    const wallet = new CoreWallet(address, {
-      stateProvider: this.shared.sequence.stateProvider,
-      guest: this.shared.sequence.guest,
+    const isGuardMigration = action === Actions.MigrateGuard
+    const walletKey = address.toLowerCase()
+    if (!isGuardMigration) {
+      this.ordinaryConfigUpdatesInFlight.set(walletKey, (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) + 1)
+    }
+
+    try {
+      if (isGuardMigration && !this.shared.sequence.enableGuardMigration) {
+        throw new Error('guard-migration-disabled')
+      }
+
+      const wallet = new CoreWallet(address, {
+        stateProvider: this.shared.sequence.stateProvider,
+        guest: this.shared.sequence.guest,
+      })
+
+      const status = await wallet.getStatus()
+      const { loginTopology, devicesTopology, modules, guardTopology } = fromConfig(status.configuration)
+
+      const nextLoginTopology = changes.loginTopology ?? loginTopology
+      const nextDevicesTopology = changes.devicesTopology ?? devicesTopology
+
+      // Guard rotation is an explicit operation. Piggybacking it on an ordinary update can make
+      // a persisted session revocation or logout carry a migration that is later resumed unexpectedly.
+      const migrated = isGuardMigration
+        ? this.migrateGuardParts(changes.modules ?? modules, changes.guardTopology ?? guardTopology)
+        : { modules: changes.modules ?? modules, guardTopology: changes.guardTopology ?? guardTopology, changed: false }
+      if (isGuardMigration && !migrated.changed) {
+        throw new Error('guard-migration-not-needed')
+      }
+      if (isGuardMigration && (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
+        throw new Error('guard-migration-deferred')
+      }
+      const nextModules = migrated.modules
+      const nextGuardTopology = migrated.guardTopology
+
+      // Every configuration update goes through here, so this also cleans up
+      // recovery modules of older configurations
+      await this.shared.modules.recovery.cleanModules(nextModules)
+
+      const nextConfiguration = toConfig(
+        status.configuration.checkpoint + 1n,
+        nextLoginTopology,
+        nextDevicesTopology,
+        nextModules,
+        nextGuardTopology,
+      )
+      await this.shared.modules.recovery.assertConfiguration(nextConfiguration)
+
+      const envelope = await wallet.prepareUpdate(nextConfiguration)
+
+      // Recheck after asynchronous preparation so a normal update that started in the meantime wins.
+      if (isGuardMigration && (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
+        throw new Error('guard-migration-deferred')
+      }
+
+      const requestId = await this.shared.modules.signatures.request(envelope, action, {
+        origin,
+      })
+
+      return requestId
+    } finally {
+      if (!isGuardMigration) {
+        const remaining = (this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 1) - 1
+        if (remaining === 0) this.ordinaryConfigUpdatesInFlight.delete(walletKey)
+        else this.ordinaryConfigUpdatesInFlight.set(walletKey, remaining)
+      }
+    }
+  }
+
+  private migrateGuardParts(
+    modules: Module[],
+    guardTopology?: Config.Topology,
+  ): { modules: Module[]; guardTopology?: Config.Topology; changed: boolean } {
+    const guards = this.shared.modules.guards
+    let changed = false
+
+    const nextGuardTopology = guardTopology && guards.migrateTopology(guardTopology, 'wallet')
+    if (nextGuardTopology) {
+      changed = true
+    }
+
+    const nextModules = modules.map((module) => {
+      const guardLeaf = module.guardLeaf && guards.migrateTopology(module.guardLeaf, 'sessions')
+      if (!guardLeaf) {
+        return module
+      }
+      changed = true
+      return { ...module, guardLeaf }
     })
 
-    const status = await wallet.getStatus()
-    const { loginTopology, devicesTopology, modules, guardTopology } = fromConfig(status.configuration)
+    return { modules: nextModules, guardTopology: nextGuardTopology ?? guardTopology, changed }
+  }
 
-    const nextLoginTopology = changes.loginTopology ?? loginTopology
-    const nextDevicesTopology = changes.devicesTopology ?? devicesTopology
-    const nextModules = changes.modules ?? modules
-    const nextGuardTopology = changes.guardTopology ?? guardTopology
+  /**
+   * Returns true if the configuration names a rotated-out guard (see `ManagerOptions.legacyGuardAddresses`).
+   */
+  public referencesLegacyGuard(configuration: Config.Config): boolean {
+    try {
+      const { modules, guardTopology } = fromConfig(configuration)
+      return this.migrateGuardParts(modules, guardTopology).changed
+    } catch {
+      return false
+    }
+  }
 
-    // Every configuration update goes through here, so this also cleans up
-    // recovery modules of older configurations
-    await this.shared.modules.recovery.cleanModules(nextModules)
+  /**
+   * Returns true if the wallet's latest configuration still references a rotated-out guard
+   * (see `ManagerOptions.legacyGuardAddresses`).
+   */
+  public async needsGuardMigration(wallet: Address.Address): Promise<boolean> {
+    const { modules, guardTopology } = await this.getConfigurationParts(wallet)
+    return this.migrateGuardParts(modules, guardTopology).changed
+  }
 
-    const nextConfiguration = toConfig(
-      status.configuration.checkpoint + 1n,
-      nextLoginTopology,
-      nextDevicesTopology,
-      nextModules,
-      nextGuardTopology,
-    )
-    await this.shared.modules.recovery.assertConfiguration(nextConfiguration)
+  /**
+   * Requests a configuration update that replaces rotated-out guards with the current ones.
+   * It is signed like any other update (a device plus the guard currently in the configuration).
+   *
+   * @returns The signature request id, or undefined if the wallet does not need to migrate.
+   */
+  public async migrateGuard(wallet: Address.Address): Promise<string | undefined> {
+    if (!this.shared.sequence.enableGuardMigration || !(await this.needsGuardMigration(wallet))) {
+      return undefined
+    }
 
-    const envelope = await wallet.prepareUpdate(nextConfiguration)
+    return this.requestConfigurationUpdate(wallet, {}, Actions.MigrateGuard, 'wallet-webapp')
+  }
 
-    const requestId = await this.shared.modules.signatures.request(envelope, action, {
-      origin,
-    })
+  public async prepareGuardSettlement(wallet: Address.Address): Promise<string | undefined> {
+    if (!this.shared.sequence.enableGuardMigration) {
+      return undefined
+    }
+    return this.shared.modules.guardSettlements.request(wallet, 'wallet-webapp')
+  }
 
-    return requestId
+  public async completeGuardSettlement(requestId: string): Promise<GuardSettlementResult[]> {
+    if (!this.shared.sequence.enableGuardMigration) {
+      throw new Error('guard-migration-disabled')
+    }
+    return this.shared.modules.guardSettlements.complete(requestId)
   }
 
   public async completeConfigurationUpdate(requestId: string) {
@@ -1307,17 +1461,73 @@ export class Wallets implements WalletsInterface {
       throw new Error('invalid-request-payload')
     }
 
-    if (!Envelope.reachedThreshold(request.envelope)) {
+    let wallet: CoreWallet | undefined
+    let alreadyApplied = false
+    if (request.action === Actions.MigrateGuard) {
+      if (!this.shared.sequence.enableGuardMigration) {
+        throw new Error('guard-migration-disabled')
+      }
+      if (request.status !== 'pending') {
+        if (request.status === 'cancelled') {
+          wallet = new CoreWallet(request.wallet, {
+            stateProvider: this.shared.sequence.stateProvider,
+            guest: this.shared.sequence.guest,
+          })
+          const currentStatus = await wallet.getStatus()
+          alreadyApplied = Hex.from(currentStatus.imageHash) === Hex.from(request.envelope.payload.imageHash)
+        }
+        if (!alreadyApplied) {
+          throw new Error('signature-request-not-pending')
+        }
+      }
+      if (!alreadyApplied) {
+        const walletKey = request.wallet.toLowerCase()
+        if ((this.ordinaryConfigUpdatesInFlight.get(walletKey) ?? 0) > 0) {
+          throw new Error('guard-migration-deferred')
+        }
+        const competingUpdates = (await this.shared.modules.signatures.list()).some(
+          (pending) =>
+            pending.id !== requestId &&
+            pending.status === 'pending' &&
+            pending.wallet.toLowerCase() === walletKey &&
+            Payload.isConfigUpdate(pending.envelope.payload) &&
+            pending.action !== Actions.MigrateGuard,
+        )
+        if (competingUpdates) {
+          throw new Error('guard-migration-deferred')
+        }
+      }
+    }
+
+    if (!alreadyApplied && !Envelope.reachedThreshold(request.envelope)) {
       throw new Error('insufficient-weight')
     }
 
-    const wallet = new CoreWallet(request.wallet, {
+    wallet ??= new CoreWallet(request.wallet, {
       stateProvider: this.shared.sequence.stateProvider,
       guest: this.shared.sequence.guest,
     })
 
-    await wallet.submitUpdate(request.envelope as Envelope.Signed<Payload.ConfigUpdate>)
+    if (!alreadyApplied) {
+      await wallet.submitUpdate(request.envelope as Envelope.Signed<Payload.ConfigUpdate>, {
+        expectedConfigurationHash: Hex.from(Config.hashConfiguration(request.envelope.configuration)),
+      })
+    }
     await this.shared.modules.signatures.complete(requestId)
+
+    if (alreadyApplied || request.action !== Actions.MigrateGuard) {
+      return
+    }
+
+    // If this update moved the wallet off a rotated-out guard, ask for the settlement of the new configuration
+    const previous = fromConfig(request.envelope.configuration)
+    if (this.migrateGuardParts(previous.modules, previous.guardTopology).changed) {
+      try {
+        await this.prepareGuardSettlement(request.wallet)
+      } catch (error) {
+        this.shared.modules.logger.log('Failed to request guard settlement', error)
+      }
+    }
   }
 
   async login(args: LoginArgs): Promise<string> {
