@@ -166,6 +166,7 @@ export class OtpChallenge extends Challenge {
   private answer?: string
   private recipient?: string
   private signer?: Key
+  private verifier?: string
 
   private constructor(readonly identityType: IdentityType) {
     super()
@@ -205,15 +206,18 @@ export class OtpChallenge extends Challenge {
     return {
       authMode: AuthMode.OTP,
       identityType: this.identityType,
-      verifier: this.recipient ?? (this.signer ? `${this.signer.keyType}:${this.signer.address}` : ''),
+      verifier: this.verifier ?? this.recipient ?? (this.signer ? `${this.signer.keyType}:${this.signer.address}` : ''),
       answer: this.answer,
     }
   }
 
-  public withAnswer(codeChallenge: string, otp: string): OtpChallenge {
+  // verifier is the one returned by commitVerifier. The server normalizes the recipient, so it can differ from
+  // the recipient as typed (letter case, whitespace). Without it, the recipient or signer is used.
+  public withAnswer(codeChallenge: string, otp: string, verifier?: string): OtpChallenge {
     const challenge = new OtpChallenge(this.identityType)
     challenge.recipient = this.recipient
     challenge.signer = this.signer
+    challenge.verifier = verifier || undefined
     const answerHash = Hash.keccak256(Bytes.fromString(codeChallenge + otp))
     challenge.answer = Hex.fromBytes(answerHash)
     return challenge

@@ -99,12 +99,12 @@ export class OtpHandler extends IdentityHandler implements Handler {
     // eslint-disable-next-line no-async-promise-executor
     return new Promise(async (resolve, reject) => {
       try {
-        const { loginHint, challenge: codeChallenge } = await this.nitroCommitVerifier(challenge)
+        const { verifier, loginHint, challenge: codeChallenge } = await this.nitroCommitVerifier(challenge)
 
         const respond: RespondFn = async (otp) => {
           try {
             const { signer, email: returnedEmail } = await this.nitroCompleteAuth(
-              challenge.withAnswer(codeChallenge, otp),
+              challenge.withAnswer(codeChallenge, otp, verifier),
             )
             resolve({ signer, email: returnedEmail })
           } catch (e) {
