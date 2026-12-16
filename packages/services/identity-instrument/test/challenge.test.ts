@@ -164,6 +164,13 @@ describe('OtpChallenge', () => {
         expect(params.answer).toBe(finalAnswer)
       })
 
+      it('uses the verifier returned by commitVerifier when given', () => {
+        const challenge = OtpChallenge.fromRecipient(IdentityType.Email, ' Test@Example.com')
+        const params = challenge.withAnswer(codeChallenge, otp, recipient).getCompleteParams()
+        expect(params.verifier).toBe(recipient)
+        expect(params.answer).toBe(finalAnswer)
+      })
+
       it('throws if answer is not provided', () => {
         const challenge = OtpChallenge.fromRecipient(IdentityType.Email, recipient)
         expect(() => challenge.getCompleteParams()).toThrow()
