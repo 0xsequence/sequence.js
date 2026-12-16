@@ -1,5 +1,11 @@
 # @0xsequence/identity-instrument
 
+## 3.0.14
+
+### Patch Changes
+
+- [#1081](https://github.com/0xsequence/sequence.js/pull/1081) [`9654b8a`](https://github.com/0xsequence/sequence.js/commit/9654b8a0fa53f3aee7b547a859223d07b19213c4) Thanks [@patrislav](https://github.com/patrislav)! - Complete email OTP login with the verifier returned by `commitVerifier`, so emails typed with uppercase letters or surrounding whitespace can log in.
+
 ## 3.0.13
 
 ### Patch Changes
