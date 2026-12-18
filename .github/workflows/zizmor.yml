@@ -1,19 +1,33 @@
 name: Workflow lint
 
-# zizmor, shared from 0xPolygon/pipelines. No path filter, so it can be made a
-# required check: a check skipped by a path filter stays pending.
+# Lints the GitHub Actions workflows, composite actions and Dependabot config
+# with zizmor. Findings go to code scanning and the job passes; a "Require code
+# scanning results" ruleset rule for zizmor makes new findings block a PR.
+# No path filter on purpose: a required check skipped by a path filter stays
+# pending and blocks the merge.
 on:
   pull_request:
   schedule:
     - cron: "41 6 * * 1"
-  workflow_dispatch:
 
 permissions: {}
 
 jobs:
   zizmor:
+    name: zizmor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: read
-      actions: read
-      security-events: write # SARIF upload to code scanning
-    uses: 0xPolygon/pipelines/.github/workflows/security-zizmor.yml@cb7db0e0135424415839eefb4a81052a84cda278 # main, 2026-11-16
+      contents: read # checkout; implicit on public repos
+      actions: read # SARIF upload on private repos
+      security-events: write # SARIF upload
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.33.1 # the action defaults to latest; bump deliberately
+          min-severity: medium
+          min-confidence: medium
+          advanced-security: true
