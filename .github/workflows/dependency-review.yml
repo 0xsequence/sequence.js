@@ -11,7 +11,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write # comment-summary-in-pr
-    uses: 0xPolygon/pipelines/.github/workflows/security-dependency-review.yml@cb7db0e0135424415839eefb4a81052a84cda278 # main, 2026-11-16
+    uses: 0xPolygon/pipelines/.github/workflows/security-dependency-review.yml@261ababadbbbd22a34327aa5337a55624c783ca8 # main, 2026-11-16
     with:
       # Already in the lockfile under copyleft or unparsed licence data; new
       # dependencies with those licences still fail.
