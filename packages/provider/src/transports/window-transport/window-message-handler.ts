@@ -99,8 +99,8 @@ export class WindowMessageHandler extends BaseWalletTransport {
       return
     }
 
-    // Set the origin on the request
-    request.origin ??= event.origin
+    // Always use the origin reported by the browser, not one set in the message
+    request.origin = event.origin
 
     logger.debug('RECEIVED MESSAGE', request)
 
