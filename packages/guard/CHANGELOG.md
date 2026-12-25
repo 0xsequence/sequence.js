@@ -1,5 +1,15 @@
 # @0xsequence/guard
 
+## 2.3.52
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @0xsequence/account@2.3.52
+  - @0xsequence/core@2.3.52
+  - @0xsequence/signhub@2.3.52
+  - @0xsequence/utils@2.3.52
+
 ## 2.3.51
 
 ### Patch Changes

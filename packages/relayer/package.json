@@ -1,6 +1,6 @@
 {
   "name": "@0xsequence/relayer",
-  "version": "2.3.51",
+  "version": "2.3.52",
   "description": "relayer sub-package for Sequence",
   "repository": {
     "type": "git",

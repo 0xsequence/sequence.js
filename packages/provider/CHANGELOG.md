@@ -1,5 +1,22 @@
 # @0xsequence/provider
 
+## 2.3.52
+
+### Patch Changes
+
+- [#1090](https://github.com/0xsequence/sequence.js/pull/1090) [`a20d38a`](https://github.com/0xsequence/sequence.js/commit/a20d38af5ae6f46757826208b0026220909e0dc1) Thanks [@tolgahan-arikan](https://github.com/tolgahan-arikan)! - Use the window event origin for wallet requests
+
+- Updated dependencies []:
+  - @0xsequence/abi@2.3.52
+  - @0xsequence/account@2.3.52
+  - @0xsequence/auth@2.3.52
+  - @0xsequence/core@2.3.52
+  - @0xsequence/migration@2.3.52
+  - @0xsequence/network@2.3.52
+  - @0xsequence/relayer@2.3.52
+  - @0xsequence/utils@2.3.52
+  - @0xsequence/wallet@2.3.52
+
 ## 2.3.51
 
 ### Patch Changes

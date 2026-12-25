@@ -1,5 +1,15 @@
 # @0xsequence/sessions
 
+## 2.3.52
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @0xsequence/core@2.3.52
+  - @0xsequence/migration@2.3.52
+  - @0xsequence/replacer@2.3.52
+  - @0xsequence/utils@2.3.52
+
 ## 2.3.51
 
 ### Patch Changes
